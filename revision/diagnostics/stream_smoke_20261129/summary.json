@@ -1,0 +1,38 @@
+{
+  "health_status": 200,
+  "event_order": [
+    "agent_result",
+    "agent_result",
+    "agent_result",
+    "agent_result",
+    "agent_result",
+    "agent_result",
+    "final_state",
+    "done"
+  ],
+  "progress_agents": [
+    "data_preprocessing",
+    "model_training",
+    "model_evaluation",
+    "visualization",
+    "insight",
+    "report"
+  ],
+  "final_state_agents": [
+    "data_preprocessing",
+    "model_training",
+    "model_evaluation",
+    "visualization",
+    "insight",
+    "report"
+  ],
+  "final_state_has_model_summary": true,
+  "final_state_chart_count": 5,
+  "final_state_agent_sources": {
+    "visualization": "deterministic_recommendations",
+    "insight": "rule_based",
+    "report": "deterministic_fallback"
+  },
+  "http_status": 200,
+  "ollama_condition": "disabled for smoke run via unreachable loopback endpoint; deterministic fallbacks permitted"
+}

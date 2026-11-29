@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+import warnings
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -12,7 +13,13 @@ import numpy as np
 import pandas as pd
 
 from app.data_pipeline import clean_dataframe
-from app.ml_pipeline import make_group_holdout_indices, train_and_evaluate
+from app.ml_pipeline import (
+    _fit_candidate,
+    make_group_holdout_indices,
+    train_and_evaluate,
+)
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.linear_model import LogisticRegression
 
 
 class LeakageTests(unittest.TestCase):
@@ -55,6 +62,45 @@ class LeakageTests(unittest.TestCase):
         self.assertIn("target_copy", outcome.dropped_features)
         self.assertEqual(len(outcome.metrics_table), 3)
         self.assertTrue(all(np.isfinite(row["accuracy"]) for row in outcome.metrics_table))
+        self.assertEqual(len(outcome.fit_diagnostics), 2)
+        self.assertEqual(
+            [row["phase"] for row in outcome.fit_diagnostics],
+            ["validation_selection", "outer_train_final_fit"],
+        )
+        self.assertTrue(all(row["iterations_used"] is not None for row in outcome.fit_diagnostics))
+
+    def test_logistic_diagnostics_record_iterations_status_and_warnings(self):
+        estimator = LogisticRegression(max_iter=3)
+
+        class WarningPipeline:
+            def __init__(self, model):
+                self.named_steps = {"model": model}
+
+            def fit(self, X, y):
+                estimator.n_iter_ = np.asarray([3])
+                warnings.warn("did not converge", ConvergenceWarning)
+                warnings.warn("unknown solver option", UserWarning)
+
+        diagnostics = []
+        _fit_candidate(
+            WarningPipeline(estimator),
+            estimator,
+            "Logistic Regression",
+            pd.DataFrame({"x": [0.0, 1.0]}),
+            pd.Series([0, 1]),
+            "validation_selection",
+            diagnostics,
+        )
+
+        self.assertEqual(len(diagnostics), 1)
+        row = diagnostics[0]
+        self.assertEqual(row["iterations_used"], [3])
+        self.assertEqual(row["max_iter"], 3)
+        self.assertEqual(row["convergence_status"], "not_converged")
+        self.assertEqual(
+            {item["category"] for item in row["warnings"]},
+            {"ConvergenceWarning", "UserWarning"},
+        )
 
     def test_test_only_feature_values_do_not_change_training_screen(self):
         rng = np.random.default_rng(11)

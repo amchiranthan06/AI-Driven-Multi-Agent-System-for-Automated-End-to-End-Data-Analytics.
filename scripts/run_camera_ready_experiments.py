@@ -21,6 +21,7 @@ import psutil
 from flaml import AutoML
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.metrics import f1_score
+from sklearn.preprocessing import LabelEncoder
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
@@ -116,6 +117,53 @@ def select_metrics(task: str, row: dict[str, Any]) -> dict[str, float]:
     return {key: float(row[key]) for key in ("r2", "mae", "rmse")}
 
 
+def refit_flaml_selected_model(
+    automl: AutoML,
+    task: str,
+    X_outer_train: pd.DataFrame,
+    y_outer_train: pd.Series,
+    X_outer_test: pd.DataFrame,
+) -> tuple[np.ndarray, list[str], int, str]:
+    """Refit FLAML's chosen configuration on outer-training rows only."""
+    state = getattr(automl, "_state", None)
+    if state is None or getattr(state, "retrain_final", None) is not False:
+        raise RuntimeError("FLAML automatic final retraining must be disabled before the explicit refit.")
+
+    dropped = _non_predictive_features(X_outer_train, y_outer_train)
+    X_train_fit = X_outer_train.drop(columns=dropped)
+    X_test_fit = X_outer_test.drop(columns=dropped)
+    if X_train_fit.empty:
+        raise ValueError("No usable feature columns remain for the FLAML final refit.")
+    preprocessor = _build_preprocessor(X_train_fit)
+    X_train_ready = preprocessor.fit_transform(X_train_fit)
+    X_test_ready = preprocessor.transform(X_test_fit)
+
+    selected_model = automl.model
+    if selected_model is None:
+        raise RuntimeError("FLAML did not retain a selected estimator for the explicit refit.")
+    estimator_name = str(automl.best_estimator)
+    params_before_fit = repr(getattr(selected_model, "params", None))
+    if task == "classification":
+        label_encoder = LabelEncoder()
+        y_train_ready = label_encoder.fit_transform(y_outer_train)
+    else:
+        label_encoder = None
+        y_train_ready = y_outer_train.to_numpy()
+
+    selected_model.fit(X_train_ready, y_train_ready)
+    if automl.model is not selected_model:
+        raise RuntimeError("The selected FLAML estimator wrapper changed during explicit refit.")
+    if getattr(state, "retrain_final", None) is not False:
+        raise RuntimeError("FLAML automatic retraining became enabled after explicit refit.")
+    if repr(getattr(selected_model, "params", None)) != params_before_fit:
+        raise RuntimeError("The selected FLAML configuration changed during explicit refit.")
+
+    predictions = selected_model.predict(X_test_ready)
+    if label_encoder is not None:
+        predictions = label_encoder.inverse_transform(np.asarray(predictions, dtype=int))
+    return np.asarray(predictions), dropped, len(y_train_ready), estimator_name
+
+
 def benchmark_one_dataset(
     name: str,
     frame: pd.DataFrame,
@@ -164,6 +212,9 @@ def benchmark_one_dataset(
         "method": "Proposed selector",
         "budget_seconds": None,
         "split_id": split_id,
+        "outer_train_rows": len(outer_train_frame),
+        "outer_test_rows": len(outer_test_frame),
+        "final_fit_train_rows": len(outer_train_frame),
         "task": task,
         "selected_model": selector_outcome.best_model,
         "selection_metric": selector_outcome.best_metric,
@@ -172,6 +223,15 @@ def benchmark_one_dataset(
         "runtime_seconds": selector_seconds,
         **selector_memory,
         "excluded_features": selector_outcome.dropped_features,
+        "fit_diagnostics": [
+            {
+                "dataset": name,
+                "seed": seed,
+                "selected_by_validation": diagnostic["model"] == selector_outcome.best_model,
+                **diagnostic,
+            }
+            for diagnostic in selector_outcome.fit_diagnostics
+        ],
         "status": "complete",
     }]
 
@@ -204,6 +264,9 @@ def benchmark_one_dataset(
         "method": "Dummy baseline",
         "budget_seconds": None,
         "split_id": split_id,
+        "outer_train_rows": len(outer_train_frame),
+        "outer_test_rows": len(outer_test_frame),
+        "final_fit_train_rows": len(y_train),
         "task": task,
         "selected_model": dummy_model,
         "metrics": dummy_scores,
@@ -223,7 +286,6 @@ def benchmark_one_dataset(
     flaml_dropped = _non_predictive_features(X_inner_train, y_inner_train)
     X_inner_fit = X_inner_train.drop(columns=flaml_dropped)
     X_validation_fit = X_validation.drop(columns=flaml_dropped)
-    X_test_flaml = X_test.drop(columns=flaml_dropped)
 
     for budget in FLAML_BUDGETS:
         log_dir = output_dir / "flaml_trial_logs"
@@ -231,12 +293,13 @@ def benchmark_one_dataset(
         safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", name)
         log_path = log_dir / f"{safe_name}_seed_{seed}_budget_{budget}s.jsonl"
         automl = AutoML()
+        phase_times: dict[str, Any] = {"search_seconds": None, "final_refit_seconds": None}
 
         def fit_flaml() -> tuple[str, dict[str, float]]:
             preprocessor = _build_preprocessor(X_inner_fit)
             X_inner_ready = preprocessor.fit_transform(X_inner_fit)
             X_validation_ready = preprocessor.transform(X_validation_fit)
-            X_test_ready = preprocessor.transform(X_test_flaml)
+            search_started = time.perf_counter()
             automl.fit(
                 X_train=X_inner_ready,
                 y_train=y_inner_train,
@@ -250,18 +313,33 @@ def benchmark_one_dataset(
                 n_jobs=1,
                 seed=seed,
                 ensemble=False,
-                retrain_full=True,
+                retrain_full=False,
                 log_type="all",
                 log_file_name=str(log_path),
                 verbose=0,
             )
-            predictions = automl.predict(X_test_ready)
+            phase_times["search_seconds"] = time.perf_counter() - search_started
+            if getattr(getattr(automl, "_state", None), "retrain_final", None) is not False:
+                raise RuntimeError("Expected FLAML automatic final retraining to remain disabled.")
+
+            refit_started = time.perf_counter()
+            predictions, final_dropped, final_refit_rows, best_learner = refit_flaml_selected_model(
+                automl,
+                task,
+                X_train,
+                y_train,
+                X_test,
+            )
+            phase_times["final_refit_seconds"] = time.perf_counter() - refit_started
             metrics = (
                 classification_metrics(y_test, predictions)
                 if task == "classification"
                 else common.metric_dict(task, y_test, predictions)
             )
-            return str(getattr(automl, "best_estimator", "unknown")), metrics
+            phase_times["final_refit_rows"] = final_refit_rows
+            phase_times["final_refit_excluded_features"] = final_dropped
+            phase_times["automatic_retrain_disabled"] = True
+            return best_learner, metrics
 
         try:
             (best_learner, scores), elapsed, memory = common.measure(fit_flaml)
@@ -272,15 +350,25 @@ def benchmark_one_dataset(
                 "method": "FLAML AutoML",
                 "budget_seconds": budget,
                 "split_id": split_id,
+                "outer_train_rows": len(outer_train_frame),
+                "outer_test_rows": len(outer_test_frame),
+                "final_fit_train_rows": phase_times.get("final_refit_rows"),
+                "flaml_search_train_rows": len(y_inner_train),
+                "flaml_validation_rows": len(y_validation),
                 "task": task,
                 "selected_model": best_learner,
                 "metrics": scores,
                 "runtime_seconds": elapsed,
                 **memory,
-                "excluded_features": flaml_dropped,
+                "excluded_features": phase_times.get("final_refit_excluded_features", flaml_dropped),
                 "flaml_trial_count": trial_count,
                 "flaml_trial_log": str(log_path.relative_to(output_dir)),
                 "configured_time_budget_seconds": budget,
+                "flaml_search_seconds": phase_times.get("search_seconds"),
+                "flaml_final_refit_seconds": phase_times.get("final_refit_seconds"),
+                "flaml_final_refit_rows": phase_times.get("final_refit_rows"),
+                "flaml_budget_includes_final_refit": False,
+                "flaml_automatic_retrain_disabled": phase_times.get("automatic_retrain_disabled", False),
                 "status": "complete",
             })
         except Exception as exc:
@@ -290,6 +378,11 @@ def benchmark_one_dataset(
                 "method": "FLAML AutoML",
                 "budget_seconds": budget,
                 "split_id": split_id,
+                "outer_train_rows": len(outer_train_frame),
+                "outer_test_rows": len(outer_test_frame),
+                "final_fit_train_rows": phase_times.get("final_refit_rows"),
+                "flaml_search_train_rows": len(y_inner_train),
+                "flaml_validation_rows": len(y_validation),
                 "task": task,
                 "selected_model": "",
                 "metrics": {},
@@ -300,6 +393,11 @@ def benchmark_one_dataset(
                 "flaml_trial_count": count_flaml_trials(log_path),
                 "flaml_trial_log": str(log_path.relative_to(output_dir)),
                 "configured_time_budget_seconds": budget,
+                "flaml_search_seconds": phase_times.get("search_seconds"),
+                "flaml_final_refit_seconds": phase_times.get("final_refit_seconds"),
+                "flaml_final_refit_rows": phase_times.get("final_refit_rows"),
+                "flaml_budget_includes_final_refit": False,
+                "flaml_automatic_retrain_disabled": phase_times.get("automatic_retrain_disabled", False),
                 "status": "error",
                 "error": f"{type(exc).__name__}: {exc}",
             })
@@ -545,8 +643,11 @@ async def main_async(args: argparse.Namespace) -> None:
     split_path = output_dir / "outer_splits.jsonl"
     agent_outputs_path = output_dir / "agent_outputs.jsonl"
     claim_sheet_path = output_dir / "agent_claim_review_sheet.csv"
-    for path in (raw_path, split_path, agent_outputs_path, claim_sheet_path):
+    for path in (raw_path, split_path):
         path.touch()
+    if not args.skip_agent_output_capture:
+        for path in (agent_outputs_path, claim_sheet_path):
+            path.touch()
     initial_metadata = {
         "run_status": "running",
         "run_started_utc": run_started_utc,
@@ -567,6 +668,8 @@ async def main_async(args: argparse.Namespace) -> None:
         "ollama_model": ollama_initial.model,
         "ollama_base_url": ollama_client.base_url,
         "ollama_available_for_large_runs": ollama_initial.model_available,
+        "agent_output_capture_enabled": not args.skip_agent_output_capture,
+        "large_file_experiments_enabled": not args.skip_large_file_experiments,
     }
     (output_dir / "run_metadata.json").write_text(
         json.dumps(initial_metadata, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -598,18 +701,19 @@ async def main_async(args: argparse.Namespace) -> None:
             for record in batch:
                 append_jsonl(raw_path, record)
             append_jsonl(split_path, split_records[-1])
-        print(f"[{name}] capturing actual Report and Visualization agent outputs", flush=True)
-        outputs, claims = await collect_agent_outputs(name, frame, target_column)
-        agent_outputs.append(outputs)
-        claim_rows.extend(claims)
-        append_jsonl(agent_outputs_path, outputs)
-        if claims:
-            pd.DataFrame(claims).to_csv(
-                claim_sheet_path,
-                mode="a",
-                header=claim_sheet_path.stat().st_size == 0,
-                index=False,
-            )
+        if not args.skip_agent_output_capture:
+            print(f"[{name}] capturing actual Report and Visualization agent outputs", flush=True)
+            outputs, claims = await collect_agent_outputs(name, frame, target_column)
+            agent_outputs.append(outputs)
+            claim_rows.extend(claims)
+            append_jsonl(agent_outputs_path, outputs)
+            if claims:
+                pd.DataFrame(claims).to_csv(
+                    claim_sheet_path,
+                    mode="a",
+                    header=claim_sheet_path.stat().st_size == 0,
+                    index=False,
+                )
         pd.DataFrame(dataset_manifest).to_csv(output_dir / "dataset_manifest.csv", index=False)
 
     with raw_path.open("w", encoding="utf-8") as handle:
@@ -628,61 +732,86 @@ async def main_async(args: argparse.Namespace) -> None:
             **{f"metric_{key}": value for key, value in record.get("metrics", {}).items()},
         })
     pd.DataFrame(flat_rows).to_csv(output_dir / "raw_model_results.csv", index=False)
-    pd.DataFrame(claim_rows, columns=[
-        "dataset", "agent", "claim_number", "agent_source", "agent_status", "claim",
-        "computed_evidence", "label_correct_unsupported_wrong",
-    ]).to_csv(claim_sheet_path, index=False)
-    with agent_outputs_path.open("w", encoding="utf-8") as handle:
-        for output in agent_outputs:
-            handle.write(json.dumps(output, ensure_ascii=False, allow_nan=False) + "\n")
+    if not args.skip_agent_output_capture:
+        pd.DataFrame(claim_rows, columns=[
+            "dataset", "agent", "claim_number", "agent_source", "agent_status", "claim",
+            "computed_evidence", "label_correct_unsupported_wrong",
+        ]).to_csv(claim_sheet_path, index=False)
+        with agent_outputs_path.open("w", encoding="utf-8") as handle:
+            for output in agent_outputs:
+                handle.write(json.dumps(output, ensure_ascii=False, allow_nan=False) + "\n")
 
-    large_root = output_dir / "large_file_inputs"
-    synthetic_id = "synthetic_seed_42"
-    synthetic_dir = large_root / synthetic_id
-    synthetic_dir.mkdir(parents=True, exist_ok=True)
-    synthetic_path = synthetic_dir / "data.csv"
-    write_synthetic_csv(synthetic_path)
     stress_runs = []
-    stress_path = output_dir / "large_file_results.json"
-    stress_path.write_text(json.dumps({
-        "paired_ollama_condition": ollama_initial.model_available,
-        "ollama_model": ollama_initial.model,
-        "runs": stress_runs,
-        "run_status": "running",
-    }, indent=2), encoding="utf-8")
-    crop_path = BACKEND / "app/datasets/b7d02382adf34748959849d78c182b64/data.csv"
-    stress_runs.append(await run_large_workflow(
-        "project_crop_yield_csv",
-        crop_path,
-        crop_path.parent.name,
-        "Yield_tons_per_hectare",
-        "Local project CSV; public provenance was not recorded in the source project.",
-        ollama_initial.model_available,
-    ))
-    stress_path.write_text(json.dumps({
-        "paired_ollama_condition": ollama_initial.model_available,
-        "ollama_model": ollama_initial.model,
-        "runs": stress_runs,
-        "run_status": "running",
-    }, indent=2, ensure_ascii=False), encoding="utf-8")
-    dataset_store.DATASETS_DIR = large_root
-    stress_runs.append(await run_large_workflow(
-        "synthetic_seed_42",
-        synthetic_path,
-        synthetic_id,
-        "target",
-        "Generated by this script with NumPy default_rng(seed=42); 1,000,000 rows and five columns.",
-        ollama_initial.model_available,
-    ))
-    stress_path.write_text(
-        json.dumps({
+    if not args.skip_large_file_experiments:
+        large_root = output_dir / "large_file_inputs"
+        synthetic_id = "synthetic_seed_42"
+        synthetic_dir = large_root / synthetic_id
+        synthetic_dir.mkdir(parents=True, exist_ok=True)
+        synthetic_path = synthetic_dir / "data.csv"
+        write_synthetic_csv(synthetic_path)
+        stress_path = output_dir / "large_file_results.json"
+        stress_path.write_text(json.dumps({
             "paired_ollama_condition": ollama_initial.model_available,
             "ollama_model": ollama_initial.model,
             "runs": stress_runs,
-            "run_status": "complete",
-        }, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
+            "run_status": "running",
+        }, indent=2), encoding="utf-8")
+        crop_path = BACKEND / "app/datasets/b7d02382adf34748959849d78c182b64/data.csv"
+        stress_runs.append(await run_large_workflow(
+            "project_crop_yield_csv",
+            crop_path,
+            crop_path.parent.name,
+            "Yield_tons_per_hectare",
+            "Local project CSV; public provenance was not recorded in the source project.",
+            ollama_initial.model_available,
+        ))
+        stress_path.write_text(json.dumps({
+            "paired_ollama_condition": ollama_initial.model_available,
+            "ollama_model": ollama_initial.model,
+            "runs": stress_runs,
+            "run_status": "running",
+        }, indent=2, ensure_ascii=False), encoding="utf-8")
+        dataset_store.DATASETS_DIR = large_root
+        stress_runs.append(await run_large_workflow(
+            "synthetic_seed_42",
+            synthetic_path,
+            synthetic_id,
+            "target",
+            "Generated by this script with NumPy default_rng(seed=42); 1,000,000 rows and five columns.",
+            ollama_initial.model_available,
+        ))
+        stress_path.write_text(
+            json.dumps({
+                "paired_ollama_condition": ollama_initial.model_available,
+                "ollama_model": ollama_initial.model,
+                "runs": stress_runs,
+                "run_status": "complete",
+            }, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    optimizer_rows = [
+        diagnostic
+        for record in records
+        for diagnostic in record.get("fit_diagnostics", [])
+    ]
+    pd.DataFrame(optimizer_rows).to_csv(output_dir / "optimizer_diagnostics.csv", index=False)
+    optimizer_summary = {}
+    for dataset_name in DATASET_TARGETS:
+        dataset_rows = [row for row in optimizer_rows if row["dataset"] == dataset_name]
+        failed_rows = [row for row in dataset_rows if row["convergence_status"] == "not_converged"]
+        selected_fits = [
+            row for row in dataset_rows
+            if row["phase"] == "outer_train_final_fit" and row["selected_by_validation"]
+        ]
+        optimizer_summary[dataset_name] = {
+            "fit_count": len(dataset_rows),
+            "not_converged_fit_count": len(failed_rows),
+            "selected_model_fit_count": len(selected_fits),
+            "selected_model_not_converged_fit_count": sum(
+                row["convergence_status"] == "not_converged" for row in selected_fits
+            ),
+        }
 
     metadata = {
         "run_status": "complete",
@@ -694,6 +823,10 @@ async def main_async(args: argparse.Namespace) -> None:
         "seeds": SEEDS,
         "flaml_time_budgets_seconds": FLAML_BUDGETS,
         "flaml_max_iter": "not set; search is bounded by time_budget",
+        "flaml_budget_scope": "The configured 8s/60s time_budget applies to AutoML.fit search only; it excludes external preprocessing and the separately timed explicit final refit.",
+        "flaml_final_fit": "Automatic retraining is disabled and asserted false; the selected estimator wrapper is explicitly fit once on all target-complete outer-training rows using a preprocessor newly fit on those same rows. Outer-test rows are transformed and scored only.",
+        "flaml_estimator_pool": ["lgbm", "rf", "extra_tree", "xgboost"],
+        "selector_estimator_pool": "Logistic Regression, Random Forest, Gradient Boosting (classification); Linear Regression, Random Forest, Gradient Boosting (regression). Pools intentionally differ.",
         "holdout_protocol": "Five repeated 80/20 group holdouts on unfiltered rows; target-missing rows are excluded separately within each partition after splitting; exact duplicate rows are grouped; one inner 75/25 group holdout within target-complete outer training rows for model selection and FLAML validation.",
         "selector_metric": "weighted F1 for classification; R2 for regression",
         "reported_metrics": "accuracy and weighted F1 for classification; R2, MAE, and RMSE for regression",
@@ -708,6 +841,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 "python": "python",
                 "flaml": "flaml",
                 "scikit_learn": "scikit-learn",
+                "scipy": "scipy",
                 "pandas": "pandas",
                 "numpy": "numpy",
                 "psutil": "psutil",
@@ -716,7 +850,7 @@ async def main_async(args: argparse.Namespace) -> None:
             }.items()
         },
         "hardware": hardware,
-        "runtime_note": "All benchmark methods were run sequentially in this process on the recorded host. Backend RSS excludes the separate Ollama process and GPU/VRAM.",
+        "runtime_note": "All benchmark methods were run sequentially in this process on the recorded host. FLAML search and explicit final-refit times are separate; total runtime includes both. Backend RSS excludes the separate Ollama process and GPU/VRAM.",
     }
     (output_dir / "run_metadata.json").write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -733,6 +867,16 @@ def parse_args() -> argparse.Namespace:
         "--output-dir",
         type=Path,
         default=ROOT / "revision/results" / f"run_{datetime.now():%Y%m%d_%H%M%S}",
+    )
+    parser.add_argument(
+        "--skip-agent-output-capture",
+        action="store_true",
+        help="Skip the separate LLM Report/Visualization output capture.",
+    )
+    parser.add_argument(
+        "--skip-large-file-experiments",
+        action="store_true",
+        help="Skip the two large-file workflow experiments.",
     )
     return parser.parse_args()
 

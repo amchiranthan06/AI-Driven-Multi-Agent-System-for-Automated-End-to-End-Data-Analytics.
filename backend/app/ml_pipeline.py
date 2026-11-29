@@ -3,14 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
+import warnings
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 try:
     from sklearn.compose import ColumnTransformer
     from sklearn.base import clone
     from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor
+    from sklearn.exceptions import ConvergenceWarning
     from sklearn.impute import SimpleImputer
     from sklearn.linear_model import LinearRegression, LogisticRegression
     from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, mean_squared_error, precision_score, r2_score, recall_score, roc_auc_score
@@ -20,6 +23,7 @@ try:
 except ImportError:  # pragma: no cover - dependency might not be present on first boot
     ColumnTransformer = None
     GroupShuffleSplit = None
+    ConvergenceWarning = None
 
 
 @dataclass
@@ -30,6 +34,7 @@ class TrainingOutcome:
     best_metric: str
     candidates: list[dict[str, Any]]
     metrics_table: list[dict[str, Any]]
+    fit_diagnostics: list[dict[str, Any]]
     evaluation_notes: list[str]
     dropped_features: list[str]
 
@@ -115,12 +120,13 @@ def train_and_evaluate(
     best_model_name = ""
     best_metric = "f1" if task_type == "classification" else "r2"
     validation_scores: dict[str, float] = {}
+    fit_diagnostics: list[dict[str, Any]] = []
     for model_name, estimator in candidates:
         pipeline = Pipeline([
             ("preprocessor", clone(preprocessor)),
             ("model", clone(estimator)),
         ])
-        pipeline.fit(X_train_fit, y_train)
+        _fit_candidate(pipeline, estimator, model_name, X_train_fit, y_train, "validation_selection", fit_diagnostics)
         validation_metrics = _evaluate_pipeline(task_type, pipeline, X_validation_fit, y_validation)
         score = float(validation_metrics[best_metric])
         validation_scores[model_name] = score
@@ -143,7 +149,7 @@ def train_and_evaluate(
             ("preprocessor", clone(final_preprocessor)),
             ("model", clone(estimator)),
         ])
-        pipeline.fit(X_final_fit, y_final_train)
+        _fit_candidate(pipeline, estimator, model_name, X_final_fit, y_final_train, "outer_train_final_fit", fit_diagnostics)
         row = {"model": model_name, **_evaluate_pipeline(task_type, pipeline, X_test_fit, y_test)}
         metrics_table.append(row)
 
@@ -158,9 +164,54 @@ def train_and_evaluate(
             for model_name, _ in candidates
         ],
         metrics_table=metrics_table,
+        fit_diagnostics=fit_diagnostics,
         evaluation_notes=_build_evaluation_notes(task_type, metrics_table, best_model_name),
         dropped_features=dropped_features,
     )
+
+
+def _fit_candidate(
+    pipeline: Pipeline,
+    estimator: Any,
+    model_name: str,
+    X: pd.DataFrame,
+    y: pd.Series,
+    phase: str,
+    diagnostics: list[dict[str, Any]],
+) -> None:
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        pipeline.fit(X, y)
+
+    if not isinstance(estimator, LogisticRegression):
+        return
+
+    fitted_model = pipeline.named_steps["model"]
+    raw_iterations = getattr(fitted_model, "n_iter_", None)
+    iterations = None if raw_iterations is None else np.asarray(raw_iterations).reshape(-1).astype(int).tolist()
+    warning_rows = [
+        {"category": item.category.__name__, "message": str(item.message)}
+        for item in captured
+    ]
+    convergence_warning = bool(
+        ConvergenceWarning is not None
+        and any(issubclass(item.category, ConvergenceWarning) for item in captured)
+    )
+    reached_limit = iterations is not None and any(value >= int(estimator.max_iter) for value in iterations)
+    if convergence_warning or reached_limit:
+        status = "not_converged"
+    elif iterations is None:
+        status = "not_verified"
+    else:
+        status = "converged"
+    diagnostics.append({
+        "model": model_name,
+        "phase": phase,
+        "iterations_used": iterations,
+        "max_iter": int(estimator.max_iter),
+        "convergence_status": status,
+        "warnings": warning_rows,
+    })
 
 
 def _build_preprocessor(features: pd.DataFrame) -> ColumnTransformer:

@@ -59,9 +59,11 @@ async def stream(
             state["metadata"] = profile
             state["dataset_preview"] = compact_profile_text(profile)
         async for result in stream_analytics_state(state):
-            state["results"].append(result)
             yield f"event: agent_result\ndata: {json.dumps(result)}\n\n"
-        state["charts"] = await generate_chart_artifacts(state)
+        # Charts are generated inside VisualizationAgent and stored on state["charts"].
+        # Only regenerate as a safety net if none were produced.
+        if not state.get("charts"):
+            state["charts"] = await generate_chart_artifacts(state)
         yield f"event: final_state\ndata: {json.dumps(state)}\n\n"
         yield "event: done\ndata: {}\n\n"
 

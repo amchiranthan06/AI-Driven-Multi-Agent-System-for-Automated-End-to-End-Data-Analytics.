@@ -196,12 +196,17 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
         plt.xlabel("missing cells")
         plt.ylabel("")
         _apply_chart_style()
+        worst_col = missing_counts.index[0]
+        worst_n = int(missing_counts.iloc[0])
         artifacts.append(
             _save_chart(
                 output_dir,
                 f"chart_{len(artifacts)+1}.png",
                 "Missing value summary",
-                "Highlights columns with the highest missing-value counts before modeling.",
+                f"Shows null-cell counts per column before modeling. "
+                f"'{worst_col}' has the most missing values ({worst_n:,}). "
+                f"Columns with >20% missingness may need dropping or domain-specific imputation. "
+                f"All missing values shown here are filled inside each training split to prevent data leakage.",
             )
         )
 
@@ -215,12 +220,21 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
             plt.xlabel("records")
             plt.ylabel("")
             _apply_chart_style()
+            majority = counts.index[-1]
+            minority = counts.index[0]
+            imbalance_ratio = counts.iloc[-1] / max(counts.iloc[0], 1)
+            imbalance_note = (
+                f"Ratio of majority ('{majority}') to minority ('{minority}') class is {imbalance_ratio:.1f}x. "
+                f"{'Significant imbalance detected — consider class-weight adjustment or SMOTE.' if imbalance_ratio > 3 else 'Class balance looks acceptable for standard training.'}"
+            )
             artifacts.append(
                 _save_chart(
                     output_dir,
                     f"chart_{len(artifacts)+1}.png",
                     f"Target distribution: {target_column}",
-                    f"Class balance for target column {target_column}.",
+                    f"Class frequency for target '{target_column}'. "
+                    f"Unequal bars mean class imbalance — a model that always predicts the majority class "
+                    f"can achieve misleadingly high accuracy. {imbalance_note}",
                 )
             )
         elif target_column in numeric_columns:
@@ -230,12 +244,21 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
             plt.xlabel(target_column)
             plt.ylabel("records")
             _apply_chart_style()
+            skew = float(target.skew()) if len(target) > 2 else 0.0
+            skew_note = (
+                f"Skewness = {skew:.2f}. "
+                + ("Right-skewed — consider log-transforming the target before regression." if skew > 1
+                   else "Left-skewed — consider reflecting and log-transforming." if skew < -1
+                   else "Roughly symmetric — no transformation needed.")
+            )
             artifacts.append(
                 _save_chart(
                     output_dir,
                     f"chart_{len(artifacts)+1}.png",
                     f"Target distribution: {target_column}",
-                    f"Distribution of continuous target column {target_column}.",
+                    f"Distribution of continuous target '{target_column}'. "
+                    f"Look for skewness, outliers, or multiple peaks that may affect regression quality. "
+                    f"{skew_note}",
                 )
             )
 
@@ -265,7 +288,9 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
                                 output_dir,
                                 f"chart_{len(artifacts)+1}.png",
                                 f"{feature_col} by {target_column}",
-                                f"Compares a high-signal numeric feature against target classes.",
+                                f"Box plot of '{feature_col}' — the highest-correlation numeric feature — grouped by target class '{target_column}'. "
+                                f"Boxes that don't overlap indicate '{feature_col}' separates the classes well and will be a strong predictor. "
+                                f"Wide boxes mean high within-class variance; dots beyond whiskers are potential outliers.",
                             )
                         )
             elif target_column in numeric_columns and feature_col != target_column:
@@ -277,12 +302,22 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
                     plt.xlabel(feature_col)
                     plt.ylabel(target_column)
                     _apply_chart_style()
+                    corr_val = float(scatter.corr().iloc[0, 1]) if len(scatter) > 2 else 0.0
+                    corr_desc = (
+                        "strong positive" if corr_val > 0.7
+                        else "strong negative" if corr_val < -0.7
+                        else "moderate" if abs(corr_val) > 0.4
+                        else "weak"
+                    )
                     artifacts.append(
                         _save_chart(
                             output_dir,
                             f"chart_{len(artifacts)+1}.png",
                             f"{target_column} vs {feature_col}",
-                            f"Shows the relationship between {feature_col} and target {target_column}.",
+                            f"Scatter of target '{target_column}' against the most correlated feature '{feature_col}' "
+                            f"(Pearson r = {corr_val:.2f}, {corr_desc} relationship). "
+                            f"A diagonal trend confirms linear predictive power. "
+                            f"A fan shape (wider spread at one end) suggests heteroscedasticity.",
                         )
                     )
 
@@ -302,12 +337,32 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
                     if pd.notna(value):
                         plt.text(j, i, f"{value:.2f}", ha="center", va="center", color="#111827", fontsize=8)
             plt.tight_layout()
+            # Find the most correlated feature pair (off-diagonal)
+            high_corr_note = ""
+            try:
+                corr_abs = corr.abs()
+                mask = pd.DataFrame(True, index=corr_abs.index, columns=corr_abs.columns)
+                for k in range(len(mask)):
+                    mask.iloc[k, k] = False
+                top_pair = corr_abs[mask].stack().idxmax()
+                top_val = corr_abs.loc[top_pair[0], top_pair[1]]
+                if top_val > 0.75:
+                    high_corr_note = (
+                        f" '{top_pair[0]}' and '{top_pair[1]}' are highly correlated ({top_val:.2f}) — "
+                        f"consider removing one to reduce multicollinearity."
+                    )
+            except Exception:
+                pass
             artifacts.append(
                 _save_chart(
                     output_dir,
                     f"chart_{len(artifacts)+1}.png",
                     "Numeric correlation heatmap",
-                    "Shows correlation strength between important numeric columns.",
+                    f"Pairwise Pearson correlations between numeric columns. "
+                    f"Dark red = strong positive, dark blue = strong negative. "
+                    f"Values near ±1 indicate redundant features that may cause multicollinearity. "
+                    f"The column most correlated with the target is typically the most predictive feature."
+                    f"{high_corr_note}",
                 )
             )
 
@@ -334,7 +389,10 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
                     output_dir,
                     f"chart_{len(artifacts)+1}.png",
                     f"{metric_col} over time",
-                    f"Trend of {metric_col} across {time_col}.",
+                    f"Line chart of '{metric_col}' aggregated over '{time_col}'. "
+                    f"Look for an overall upward or downward trend, recurring peaks (seasonality), "
+                    f"and sharp breaks that may indicate data collection gaps or external events. "
+                    f"A strong trend means the model may benefit from time-based lag features.",
                 )
             )
 
@@ -356,12 +414,16 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
             plt.xlabel("value")
             plt.ylabel("")
             _apply_chart_style()
+            top_cat = str(aggregated.index[0])
             artifacts.append(
                 _save_chart(
                     output_dir,
                     f"chart_{len(artifacts)+1}.png",
                     f"{metric_candidates[0]} by {cat_col}",
-                    f"Category comparison showing aggregated {', '.join(metric_candidates)} across {cat_col}.",
+                    f"Total '{metric_candidates[0]}' broken down by category '{cat_col}'. "
+                    f"'{top_cat}' contributes the most. "
+                    f"Large gaps between bars indicate '{cat_col}' is a strong grouping variable — "
+                    f"useful as a feature or for segment-specific modeling.",
                 )
             )
 
@@ -376,12 +438,15 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
             plt.xlabel(x_col)
             plt.ylabel(y_col)
             _apply_chart_style()
+            corr_val = float(scatter.corr().iloc[0, 1]) if len(scatter) > 2 else 0.0
             artifacts.append(
                 _save_chart(
                     output_dir,
                     f"chart_{len(artifacts)+1}.png",
                     f"{y_col} vs {x_col}",
-                    f"Relationship between numeric columns {x_col} and {y_col}.",
+                    f"Scatter of '{y_col}' against '{x_col}' (r = {corr_val:.2f}). "
+                    f"A diagonal trend indicates a linear relationship between these features. "
+                    f"Clusters suggest sub-populations; outliers far from the main cloud may be anomalies.",
                 )
             )
 
@@ -395,12 +460,21 @@ def _schema_driven_charts(csv_text: str, output_dir: Path, state: AnalyticsState
             plt.xlabel(metric_col)
             plt.ylabel("records")
             _apply_chart_style()
+            skew = float(values.skew()) if len(values) > 2 else 0.0
+            skew_note = (
+                "Right-skewed (long right tail) — log or sqrt transform may help." if skew > 1
+                else "Left-skewed (long left tail) — reflect and log transform may help." if skew < -1
+                else "Roughly symmetric — no transformation needed."
+            )
             artifacts.append(
                 _save_chart(
                     output_dir,
                     f"chart_{len(artifacts)+1}.png",
                     f"Distribution of {metric_col}",
-                    f"Distribution chart for {metric_col} to highlight spread and skew.",
+                    f"Histogram of '{metric_col}' (skewness = {skew:.2f}). "
+                    f"{skew_note} "
+                    f"Multiple peaks suggest distinct sub-groups in the data worth investigating. "
+                    f"Extreme outliers appear as isolated bars far from the main distribution.",
                 )
             )
 
@@ -427,12 +501,16 @@ def _evaluation_charts(state: AnalyticsState, output_dir: Path, start_index: int
         plt.ylim(0, 1.05)
         plt.xticks(rotation=20, ha="right")
         _apply_chart_style()
+        best_model = summary.get("best_model", "")
         artifacts.append(
             _save_chart(
                 output_dir,
                 f"chart_{start_index}.png",
                 "Classification model comparison",
-                "Compares accuracy, precision, recall, and F1-score across trained classifiers.",
+                f"Grouped bar chart comparing all candidate models on accuracy, precision, recall, F1, and ROC-AUC. "
+                f"'{best_model}' was selected based on the highest validation F1. "
+                f"A model with high accuracy but low F1 struggles with minority classes. "
+                f"High precision with low recall means the model is conservative — it predicts positives rarely but correctly.",
             )
         )
     elif task_type == "regression" and "r2" in df.columns:
@@ -443,12 +521,17 @@ def _evaluation_charts(state: AnalyticsState, output_dir: Path, start_index: int
         plt.ylabel("score")
         plt.xticks(rotation=20, ha="right")
         _apply_chart_style()
+        best_model = summary.get("best_model", "")
         artifacts.append(
             _save_chart(
                 output_dir,
                 f"chart_{start_index}.png",
                 "Regression model comparison",
-                "Compares R^2, RMSE, and MAE across trained regressors.",
+                f"Grouped bar chart comparing all candidate models on R², RMSE, and MAE. "
+                f"'{best_model}' was selected based on the highest validation R². "
+                f"Higher R² is better (max 1.0). Lower RMSE and MAE are better — "
+                f"compare them against the target variable's standard deviation to assess practical error magnitude. "
+                f"If all models score similarly, prefer the simpler one for easier interpretation.",
             )
         )
 

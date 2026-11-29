@@ -44,5 +44,7 @@ class AnalyticsState(TypedDict, total=False):
     target_column: str
     metadata: dict[str, Any]
     results: list[AgentResult]
+    agent_timings: list[dict[str, Any]]
+    agent_sources: dict[str, str]
     charts: list[ChartArtifact]
     model_summary: ModelSummary

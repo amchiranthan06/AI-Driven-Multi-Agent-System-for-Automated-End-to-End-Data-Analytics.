@@ -14,11 +14,12 @@ try:
     from sklearn.impute import SimpleImputer
     from sklearn.linear_model import LinearRegression, LogisticRegression
     from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, mean_squared_error, precision_score, r2_score, recall_score, roc_auc_score
-    from sklearn.model_selection import train_test_split
+    from sklearn.model_selection import GroupShuffleSplit
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import OneHotEncoder, StandardScaler
 except ImportError:  # pragma: no cover - dependency might not be present on first boot
     ColumnTransformer = None
+    GroupShuffleSplit = None
 
 
 @dataclass
@@ -37,113 +38,114 @@ def can_train_models() -> bool:
     return ColumnTransformer is not None
 
 
-def train_and_evaluate(df: pd.DataFrame, target_column: str, random_state: int = 42) -> TrainingOutcome:
+def make_group_holdout_indices(
+    frame: pd.DataFrame,
+    random_state: int,
+    test_size: float = 0.2,
+) -> tuple[Any, Any]:
+    """Split rows while keeping exact duplicate records in the same partition."""
+    if GroupShuffleSplit is None:
+        raise RuntimeError("scikit-learn is required to split model data.")
+    if not 0 < test_size < 1:
+        raise ValueError("test_size must be between 0 and 1.")
+    if len(frame) < 2:
+        raise ValueError("At least two rows are required for a holdout split.")
+    groups = pd.util.hash_pandas_object(frame, index=False).to_numpy()
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_state)
+    train_indices, test_indices = next(splitter.split(frame, groups=groups))
+    if not len(train_indices) or not len(test_indices):
+        raise ValueError("The grouped holdout split produced an empty partition.")
+    return train_indices, test_indices
+
+
+def train_and_evaluate(
+    df: pd.DataFrame,
+    target_column: str,
+    random_state: int = 42,
+    outer_split: tuple[Any, Any] | None = None,
+) -> TrainingOutcome:
     if not can_train_models():
         raise RuntimeError("scikit-learn is not installed for model training.")
-
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' was not found in the dataset.")
 
-    model_df = df.dropna(subset=[target_column]).copy()
-    feature_df = model_df.drop(columns=[target_column]).copy()
-    target = model_df[target_column].copy()
-    task_type = _infer_task_type(target)
+    # Split the submitted rows before any target-dependent row filtering.
+    model_df = df.copy().reset_index(drop=True)
+    if outer_split is None:
+        outer_train_indices, test_indices = make_group_holdout_indices(model_df, random_state, 0.2)
+    else:
+        outer_train_indices, test_indices = outer_split
+        if len(outer_train_indices) + len(test_indices) != len(model_df):
+            raise ValueError("outer_split indices must partition the input rows.")
+        if set(outer_train_indices).intersection(test_indices):
+            raise ValueError("outer_split train and test indices must not overlap.")
 
-    dropped_features = _non_predictive_features(feature_df, target)
-    if dropped_features:
-        feature_df = feature_df.drop(columns=dropped_features)
-    if feature_df.empty or not len(feature_df.columns):
-        raise ValueError("No usable feature columns remain after excluding IDs, constants, and empty columns.")
-
-    numeric_features = [column for column in feature_df.columns if pd.api.types.is_numeric_dtype(feature_df[column])]
-    categorical_features = [column for column in feature_df.columns if column not in numeric_features]
-
-    transformers = []
-    if numeric_features:
-        transformers.append(
-            (
-                "numeric",
-                Pipeline(
-                    steps=[
-                        ("imputer", SimpleImputer(strategy="median")),
-                        ("scaler", StandardScaler()),
-                    ]
-                ),
-                numeric_features,
-            )
+    # Rows without a target are ineligible for supervised fitting/scoring, but
+    # their removal happens only after their outer partition has been fixed.
+    outer_train_frame = model_df.iloc[outer_train_indices].dropna(subset=[target_column]).copy()
+    outer_test_frame = model_df.iloc[test_indices].dropna(subset=[target_column]).copy()
+    if len(outer_train_frame) < 2 or outer_test_frame.empty:
+        raise ValueError("The split needs at least two target-complete training rows and one test row.")
+    X_train_validation = outer_train_frame.drop(columns=[target_column])
+    y_train_validation = outer_train_frame[target_column]
+    X_test = outer_test_frame.drop(columns=[target_column])
+    y_test = outer_test_frame[target_column]
+    inner_groups = pd.util.hash_pandas_object(outer_train_frame, index=False).to_numpy()
+    inner_train_indices, validation_indices = next(
+        GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=random_state + 1).split(
+            X_train_validation, groups=inner_groups
         )
-    if categorical_features:
-        transformers.append(
-            (
-                "categorical",
-                Pipeline(
-                    steps=[
-                        ("imputer", SimpleImputer(strategy="most_frequent")),
-                        ("encoder", OneHotEncoder(handle_unknown="ignore")),
-                    ]
-                ),
-                categorical_features,
-            )
-        )
-    preprocessor = ColumnTransformer(transformers=transformers, remainder="drop")
+    )
+    X_train = X_train_validation.iloc[inner_train_indices]
+    y_train = y_train_validation.iloc[inner_train_indices]
+    X_validation = X_train_validation.iloc[validation_indices]
+    y_validation = y_train_validation.iloc[validation_indices]
 
-    test_size = _recommended_test_size(task_type, target)
-    test_stratify = target if task_type == "classification" and _can_stratify(target, test_size) else None
-    X_train_validation, X_test, y_train_validation, y_test = train_test_split(
-        feature_df,
-        target,
-        test_size=test_size,
-        random_state=random_state,
-        stratify=test_stratify,
-    )
-    validation_stratify = (
-        y_train_validation
-        if task_type == "classification" and _can_stratify(y_train_validation, 0.25)
-        else None
-    )
-    X_train, X_validation, y_train, y_validation = train_test_split(
-        X_train_validation,
-        y_train_validation,
-        test_size=0.25,
-        random_state=random_state + 1,
-        stratify=validation_stratify,
-    )
-    candidates = _candidate_models(task_type)
+    # Task inference and feature screening are learned from inner-training rows only.
+    task_type = _infer_task_type(y_train)
+    validation_dropped_features = _non_predictive_features(X_train, y_train)
+    X_train_fit = X_train.drop(columns=validation_dropped_features)
+    X_validation_fit = X_validation.drop(columns=validation_dropped_features)
+    if X_train_fit.empty:
+        raise ValueError("No usable feature columns remain after training-only screening.")
+    preprocessor = _build_preprocessor(X_train_fit)
+    candidates = _candidate_models(task_type, random_state)
 
     best_score: float | None = None
     best_model_name = ""
     best_metric = "f1" if task_type == "classification" else "r2"
     validation_scores: dict[str, float] = {}
     for model_name, estimator in candidates:
-        pipeline = Pipeline(
-            steps=[
-                ("preprocessor", clone(preprocessor)),
-                ("model", clone(estimator)),
-            ]
-        )
-        pipeline.fit(X_train, y_train)
-        validation_metrics = _evaluate_pipeline(task_type, pipeline, X_validation, y_validation)
+        pipeline = Pipeline([
+            ("preprocessor", clone(preprocessor)),
+            ("model", clone(estimator)),
+        ])
+        pipeline.fit(X_train_fit, y_train)
+        validation_metrics = _evaluate_pipeline(task_type, pipeline, X_validation_fit, y_validation)
         score = float(validation_metrics[best_metric])
         validation_scores[model_name] = score
         if best_score is None or score > best_score:
             best_score = score
             best_model_name = model_name
 
+    # The final fit may use all outer-training rows, never the outer test partition.
     X_final_train = pd.concat([X_train, X_validation], axis=0)
     y_final_train = pd.concat([y_train, y_validation], axis=0)
+    dropped_features = _non_predictive_features(X_final_train, y_final_train)
+    X_final_fit = X_final_train.drop(columns=dropped_features)
+    X_test_fit = X_test.drop(columns=dropped_features)
+    if X_final_fit.empty:
+        raise ValueError("No usable feature columns remain after training-only screening.")
+    final_preprocessor = _build_preprocessor(X_final_fit)
     metrics_table: list[dict[str, Any]] = []
     for model_name, estimator in candidates:
-        pipeline = Pipeline(
-            steps=[
-                ("preprocessor", clone(preprocessor)),
-                ("model", clone(estimator)),
-            ]
-        )
-        pipeline.fit(X_final_train, y_final_train)
-        row = {"model": model_name, **_evaluate_pipeline(task_type, pipeline, X_test, y_test)}
+        pipeline = Pipeline([
+            ("preprocessor", clone(final_preprocessor)),
+            ("model", clone(estimator)),
+        ])
+        pipeline.fit(X_final_fit, y_final_train)
+        row = {"model": model_name, **_evaluate_pipeline(task_type, pipeline, X_test_fit, y_test)}
         metrics_table.append(row)
-
-    evaluation_notes = _build_evaluation_notes(task_type, metrics_table, best_model_name)
 
     return TrainingOutcome(
         task_type=task_type,
@@ -151,17 +153,31 @@ def train_and_evaluate(df: pd.DataFrame, target_column: str, random_state: int =
         best_model=best_model_name,
         best_metric=best_metric,
         candidates=[
-            {
-                "model": model_name,
-                "reason": _model_reason(task_type, model_name),
-                "validation_score": validation_scores[model_name],
-            }
+            {"model": model_name, "reason": _model_reason(task_type, model_name),
+             "validation_score": validation_scores[model_name]}
             for model_name, _ in candidates
         ],
         metrics_table=metrics_table,
-        evaluation_notes=evaluation_notes,
+        evaluation_notes=_build_evaluation_notes(task_type, metrics_table, best_model_name),
         dropped_features=dropped_features,
     )
+
+
+def _build_preprocessor(features: pd.DataFrame) -> ColumnTransformer:
+    numeric_features = [column for column in features if pd.api.types.is_numeric_dtype(features[column])]
+    categorical_features = [column for column in features if column not in numeric_features]
+    transformers = []
+    if numeric_features:
+        transformers.append(("numeric", Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+        ]), numeric_features))
+    if categorical_features:
+        transformers.append(("categorical", Pipeline([
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("encoder", OneHotEncoder(handle_unknown="ignore")),
+        ]), categorical_features))
+    return ColumnTransformer(transformers, remainder="drop")
 
 
 def _non_predictive_features(features: pd.DataFrame, target: pd.Series) -> list[str]:
@@ -216,17 +232,17 @@ def _can_stratify(target: pd.Series, test_size: float) -> bool:
     return test_rows >= class_count and train_rows >= class_count
 
 
-def _candidate_models(task_type: str):
+def _candidate_models(task_type: str, random_state: int = 42):
     if task_type == "classification":
         return [
             ("Logistic Regression", LogisticRegression(max_iter=200)),
-            ("Random Forest Classifier", RandomForestClassifier(n_estimators=200, random_state=42)),
-            ("Gradient Boosting Classifier", GradientBoostingClassifier(random_state=42)),
+            ("Random Forest Classifier", RandomForestClassifier(n_estimators=200, random_state=random_state)),
+            ("Gradient Boosting Classifier", GradientBoostingClassifier(random_state=random_state)),
         ]
     return [
         ("Linear Regression", LinearRegression()),
-        ("Random Forest Regressor", RandomForestRegressor(n_estimators=200, random_state=42)),
-        ("Gradient Boosting Regressor", GradientBoostingRegressor(random_state=42)),
+        ("Random Forest Regressor", RandomForestRegressor(n_estimators=200, random_state=random_state)),
+        ("Gradient Boosting Regressor", GradientBoostingRegressor(random_state=random_state)),
     ]
 
 

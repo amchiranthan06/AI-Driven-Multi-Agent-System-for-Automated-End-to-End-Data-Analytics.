@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+import time
 
 from app.agents.agent_definitions import AGENTS
 from app.agents.state import AgentResult, AnalyticsState
@@ -37,13 +38,17 @@ async def run_analytics(
     if StateGraph is not None:
         graph = build_graph()
         state = await graph.ainvoke(state)
-        state["charts"] = await generate_chart_artifacts(state)
+        # Charts are generated inside VisualizationAgent and stored on state["charts"].
+        # Only generate here as a safety net if the agent didn't produce any.
+        if not state.get("charts"):
+            state["charts"] = await generate_chart_artifacts(state)
         return state
 
-    async for result in stream_analytics_state(state):
-        state["results"].append(result)
+    async for _ in stream_analytics_state(state):
+        pass
 
-    state["charts"] = await generate_chart_artifacts(state)
+    if not state.get("charts"):
+        state["charts"] = await generate_chart_artifacts(state)
     return state
 
 
@@ -68,13 +73,29 @@ async def stream_analytics(
         state["metadata"] = profile
         state["dataset_preview"] = compact_profile_text(profile)
     async for result in stream_analytics_state(state):
-        state["results"].append(result)
         yield result
 
 
 async def stream_analytics_state(state: AnalyticsState) -> AsyncIterator[AgentResult]:
+    if StateGraph is not None:
+        graph = build_graph()
+        async for update in graph.astream(state, stream_mode="updates"):
+            for node_update in update.values():
+                state.update(node_update)
+                results = node_update.get("results", [])
+                if results:
+                    yield results[-1]
+        return
+
     for agent in AGENTS:
-        yield await agent.run(state)
+        started = time.perf_counter()
+        result = await agent.run(state)
+        state["results"] = state.get("results", []) + [result]
+        state["agent_timings"] = state.get("agent_timings", []) + [{
+            "agent": agent.name,
+            "seconds": round(time.perf_counter() - started, 6),
+        }]
+        yield result
 
 
 def build_graph():
@@ -85,8 +106,17 @@ def build_graph():
         node_name = agent.name
 
         async def run_agent(current_state: AnalyticsState, agent_instance=agent) -> AnalyticsState:
+            started = time.perf_counter()
             result = await agent_instance.run(current_state)
-            return {**current_state, "results": current_state.get("results", []) + [result]}
+            elapsed = round(time.perf_counter() - started, 6)
+            return {
+                **current_state,
+                "results": current_state.get("results", []) + [result],
+                "agent_timings": current_state.get("agent_timings", []) + [{
+                    "agent": agent_instance.name,
+                    "seconds": elapsed,
+                }],
+            }
 
         workflow.add_node(node_name, run_agent)
         workflow.add_edge(previous_node, node_name)

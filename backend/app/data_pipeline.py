@@ -54,15 +54,15 @@ def summarize_dataframe(df: pd.DataFrame) -> dict[str, Any]:
 
 def clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any]]:
     cleaned = df.copy()
-    dropped_duplicates = int(cleaned.duplicated().sum())
-    if dropped_duplicates:
-        cleaned = cleaned.drop_duplicates().reset_index(drop=True)
+    duplicate_rows = int(cleaned.duplicated().sum())
 
     return cleaned, {
-        "dropped_duplicates": dropped_duplicates,
+        "dropped_duplicates": 0,
+        "duplicate_rows": duplicate_rows,
         "fill_actions": [],
         "remaining_missing": int(cleaned.isna().sum().sum()),
         "imputation": "deferred to training-fold pipelines",
+        "duplicate_handling": "retained and kept together during grouped splitting",
     }
 
 

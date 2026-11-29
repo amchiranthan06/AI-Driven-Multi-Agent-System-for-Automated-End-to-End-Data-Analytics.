@@ -18,13 +18,13 @@ class BaseAgent(ABC):
         self.llm = llm
 
     async def run(self, state: AnalyticsState) -> AgentResult:
-        status = await self.llm.status()
-        if not status.model_available:
+        llm_status = await self.llm.status()
+        if not llm_status.model_available:
             return {
                 "agent": self.name,
                 "title": self.title,
                 "status": "fallback",
-                "output": self.fallback(state, status.detail),
+                "output": self.fallback(state, llm_status.detail),
             }
 
         prompt = (
@@ -38,7 +38,7 @@ class BaseAgent(ABC):
             system=self.system_prompt,
             require_final_marker=True,
         )
-        status = "complete" if output else "fallback"
+        result_status = "complete" if output else "fallback"
         if not output:
             logger.warning(
                 "Suppressed %s response: %s (done_reason=%s, response_chars=%s)",
@@ -50,7 +50,7 @@ class BaseAgent(ABC):
         return {
             "agent": self.name,
             "title": self.title,
-            "status": status,
+            "status": result_status,
             "output": output or self.fallback(state, "The model response was suppressed because it lacked a final-answer marker or was truncated."),
         }
 

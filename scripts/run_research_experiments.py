@@ -227,7 +227,6 @@ def compare_models(name: str, frame: pd.DataFrame, target_name: str, seed: int) 
             estimator_list=["lgbm", "rf", "extra_tree", "xgboost"],
             n_jobs=1,
             seed=seed,
-            max_iter=30,
             ensemble=False,
             verbose=0,
             log_file_name="",

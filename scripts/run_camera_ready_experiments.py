@@ -66,6 +66,8 @@ def git_value(*args: str) -> str:
 
 
 def package_version(name: str) -> str:
+    if name == "python":
+        return platform.python_version()
     try:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
@@ -830,8 +832,15 @@ async def main_async(args: argparse.Namespace) -> None:
         "holdout_protocol": "Five repeated 80/20 group holdouts on unfiltered rows; target-missing rows are excluded separately within each partition after splitting; exact duplicate rows are grouped; one inner 75/25 group holdout within target-complete outer training rows for model selection and FLAML validation.",
         "selector_metric": "weighted F1 for classification; R2 for regression",
         "reported_metrics": "accuracy and weighted F1 for classification; R2, MAE, and RMSE for regression",
-        "flaml_preprocessing": "Feature screening and preprocessing fitted on inner training rows only; explicit X_val/y_val passed to FLAML; outer test data used only for final metrics.",
-        "full_data_decisions": "Dataset columns and target names are schema-known; benchmark task families are predeclared by dataset. The application computes descriptive full-file profiles and advisory target suggestions before the user chooses a target; these are not used to select benchmark models or evaluation rows.",
+        "flaml_preprocessing": "Search preprocessing is fit on inner-training rows only and transforms validation rows. After search, new feature screening and preprocessing are fit on all target-complete outer-training rows for one explicit final refit; test rows are transformed only.",
+        "full_data_decisions": "Dataset columns, target names, and benchmark task families are predeclared. Exact duplicate groups are identified by hashing full original rows, including target values, only to keep identical rows in one split; these hashes are not model features or selection criteria. The application computes full-file descriptive profiles and advisory target suggestions from a prefix capped at 50,000 rows; these are not used to select benchmark models or evaluation rows.",
+        "logistic_regression_diagnostics": {
+            "fields": ["dataset", "seed", "phase", "iterations_used", "max_iter", "convergence_status", "warnings", "selected_by_validation"],
+            "summary_by_dataset": optimizer_summary,
+            "source_file": "optimizer_diagnostics.csv",
+        },
+        "agent_output_capture_enabled": not args.skip_agent_output_capture,
+        "large_file_experiments_enabled": not args.skip_large_file_experiments,
         "ollama_model": ollama_initial.model,
         "ollama_base_url": ollama_client.base_url,
         "ollama_available_for_large_runs": ollama_initial.model_available,

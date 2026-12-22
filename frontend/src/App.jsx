@@ -7,10 +7,12 @@ import {
   Database,
   Gauge,
   Layers3,
+  Moon,
   Play,
   RefreshCw,
   Server,
   Sparkles,
+  Sun,
   Table2,
   Trash2,
   Upload,
@@ -38,6 +40,22 @@ export default function App() {
   const [error, setError] = useState("");
   const [datasetName, setDatasetName] = useState("No dataset loaded");
   const [finalState, setFinalState] = useState(null);
+
+  // ── Dark mode ──────────────────────────────────────────────────
+  const [darkMode, setDarkMode] = useState(() => {
+    const saved = localStorage.getItem("mas-theme");
+    if (saved) return saved === "dark";
+    return window.matchMedia("(prefers-color-scheme: dark)").matches;
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", darkMode ? "dark" : "light");
+    localStorage.setItem("mas-theme", darkMode ? "dark" : "light");
+  }, [darkMode]);
+
+  function toggleTheme() {
+    setDarkMode((prev) => !prev);
+  }
 
   const statusLabel = useMemo(() => {
     if (!status) return "Checking";
@@ -132,7 +150,6 @@ export default function App() {
       .finally(() => {
         setIsRunning(false);
       });
-      setQuestion("");
       event.target.value = "";
   }
 
@@ -165,9 +182,21 @@ export default function App() {
               Upload a CSV, run the deployed agents, review machine learning results, and generate a report locally.
             </p>
           </div>
-          <div className={`status-pill ${status?.model_available ? "ready" : "pending"}`}>
-            <Server size={18} />
-            <span>{statusLabel}</span>
+          <div className="topbar-right">
+            <button
+              className="theme-toggle"
+              type="button"
+              onClick={toggleTheme}
+              aria-label={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+              title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+            >
+              {darkMode ? <Sun size={16} /> : <Moon size={16} />}
+              <span>{darkMode ? "Light" : "Dark"}</span>
+            </button>
+            <div className={`status-pill ${status?.model_available ? "ready" : "pending"}`}>
+              <Server size={18} />
+              <span>{statusLabel}</span>
+            </div>
           </div>
         </header>
 

@@ -39,8 +39,8 @@ STAGES = [
     (
         "4",
         "Visualization Agent",
-        "Builds schema-driven Matplotlib charts and evaluation plots. Ollama may add chart "
-        "recommendations; generated chart code is a fallback only if no schema-driven chart exists.",
+        "Builds schema-driven Matplotlib charts and evaluation plots first. Ollama may add "
+        "chart recommendations; generated chart code is attempted only if no plots were produced.",
         "Chart artifacts and chart descriptions",
         "#6544A5",
     ),

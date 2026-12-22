@@ -26,6 +26,10 @@ scripts/
   check_ollama.ps1  # Ollama availability check
 ```
 
+## Demo Video
+
+[Watch the project demo video on Google Drive](https://drive.google.com/drive/folders/154fllbEHOgP_k8KJYde2BVuvkPQKTRtB?usp=drive_link)
+
 ## Quick Start
 
 ### First-time setup
